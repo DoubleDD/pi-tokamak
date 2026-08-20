@@ -1,4 +1,5 @@
 // JSONL 扫描 + token 用量聚合
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -23,17 +24,105 @@ function decodeProjectName(dirName) {
   return short || dirName;
 }
 
+async function findJsonlFiles(dir) {
+  const files = [];
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return files;
+  }
+
+  for (const entry of entries) {
+    const entryPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await findJsonlFiles(entryPath));
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      files.push(entryPath);
+    }
+  }
+  return files;
+}
+
+function crossSchemaIdentity(entry, message, usage) {
+  // This fingerprint is only used to pair one canonical Pi entry with one
+  // transcript entry. It must never deduplicate two records from the same
+  // schema because independent responses can have identical payloads.
+  const payload = JSON.stringify({
+    model: message.model || entry.model || null,
+    usage: {
+      input: usage.input || 0,
+      output: usage.output || 0,
+      cacheRead: usage.cacheRead || 0,
+      cacheWrite: usage.cacheWrite || 0,
+      cost: (typeof usage.cost === "number" ? usage.cost : usage.cost?.total) || 0,
+    },
+    content: message.content ?? entry.content ?? entry.text ?? null,
+  });
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+function parseTimestamp(entry, message) {
+  const timestamp = entry.timestamp || message.timestamp || entry.ts;
+  if (timestamp === undefined || timestamp === null) return null;
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return {
+    timestamp,
+    timestampMs: parsed.getTime(),
+    date: parsed.toISOString().slice(0, 10),
+  };
+}
+
+function extractRecord(entry, project, fallbackSessionId) {
+  const isPiMessage = entry.type === "message";
+  const isTranscriptMessage = entry.recordType === "message";
+  if (!isPiMessage && !isTranscriptMessage) return null;
+
+  const message = entry.message || {};
+  const role = entry.role || message.role;
+  if (role !== "assistant") return null;
+
+  const usage = entry.usage || message.usage;
+  if (!usage) return null;
+
+  const time = parseTimestamp(entry, message);
+  if (!time) return null;
+
+  const numericCost = typeof usage.cost === "number" ? usage.cost : usage.cost?.total;
+  return {
+    project,
+    sessionId: entry.runId || fallbackSessionId,
+    date: time.date,
+    timestamp: time.timestamp,
+    timestampMs: time.timestampMs,
+    provider: entry.provider || message.provider || "unknown",
+    model: entry.model || message.model || "unknown",
+    input: usage.input || 0,
+    output: usage.output || 0,
+    cacheRead: usage.cacheRead || 0,
+    cacheWrite: usage.cacheWrite || 0,
+    cost: numericCost || 0,
+    responseId: entry.responseId || message.responseId || null,
+    crossSchemaIdentity: crossSchemaIdentity(entry, message, usage),
+    sourceKind: isPiMessage ? "pi" : "transcript",
+    // Prefer the canonical Pi session entry if the same response is also in a
+    // subagent transcript, preserving ordinary-session metadata.
+    sourcePriority: isPiMessage ? 1 : 0,
+  };
+}
+
 /**
- * 扫描所有 session JSONL，提取每条 message 的 usage。
- * 返回扁平的 records 数组，由调用者聚合成不同维度。
+ * 递归扫描所有 session JSONL，提取 Pi 主会话与 pi-subagents transcript
+ * 中每条 assistant 模型响应的 usage。
  */
 export async function loadAllRecords(sessionDir = DEFAULT_SESSION_DIR) {
-  const records = [];
+  const candidates = [];
   let projectDirs = [];
   try {
     projectDirs = await fs.readdir(sessionDir, { withFileTypes: true });
   } catch (err) {
-    if (err.code === "ENOENT") return records;
+    if (err.code === "ENOENT") return [];
     throw err;
   }
 
@@ -41,53 +130,105 @@ export async function loadAllRecords(sessionDir = DEFAULT_SESSION_DIR) {
     if (!ent.isDirectory()) continue;
     const projDir = path.join(sessionDir, ent.name);
     const project = decodeProjectName(ent.name);
-    let files = [];
-    try {
-      files = await fs.readdir(projDir);
-    } catch {
-      continue;
-    }
-    for (const fname of files) {
-      if (!fname.endsWith(".jsonl")) continue;
-      const fpath = path.join(projDir, fname);
-      const sessionId = fname.replace(/\.jsonl$/, "");
+    const files = await findJsonlFiles(projDir);
+
+    for (const fpath of files) {
       let raw;
       try {
         raw = await fs.readFile(fpath, "utf8");
       } catch {
         continue;
       }
+
+      const entries = [];
       for (const line of raw.split("\n")) {
-        if (!line) continue;
-        let entry;
+        if (!line.trim()) continue;
         try {
-          entry = JSON.parse(line);
+          entries.push(JSON.parse(line));
         } catch {
-          continue;
+          // Ignore a malformed line without dropping the rest of the session.
         }
-        if (entry.type !== "message") continue;
-        const usage = entry.message?.usage;
-        if (!usage) continue;
-        const ts = entry.timestamp || entry.message?.timestamp;
-        const date = ts ? new Date(ts).toISOString().slice(0, 10) : null;
-        if (!date) continue;
-        records.push({
-          project,
-          sessionId,
-          date,
-          timestamp: ts,
-          provider: entry.message?.provider || "unknown",
-          model: entry.message?.model || "unknown",
-          input: usage.input || 0,
-          output: usage.output || 0,
-          cacheRead: usage.cacheRead || 0,
-          cacheWrite: usage.cacheWrite || 0,
-          cost: usage.cost?.total || 0,
-        });
+      }
+
+      const sessionEntry = entries.find((entry) => entry.type === "session");
+      const relativeFile = path.relative(projDir, fpath);
+      const fileSessionId = relativeFile.replace(/\.jsonl$/, "");
+      // Keep the historical filename-based id for ordinary top-level sessions.
+      // Nested raw child sessions use their declared id instead of "session".
+      const fallbackSessionId = relativeFile.includes(path.sep)
+        ? sessionEntry?.id || fileSessionId
+        : fileSessionId;
+
+      for (const entry of entries) {
+        const record = extractRecord(entry, project, fallbackSessionId);
+        if (record) candidates.push(record);
       }
     }
   }
-  return records;
+
+  // A responseId is an authoritative model-response identity and may safely
+  // deduplicate copies from either schema. Keep canonical Pi metadata when a
+  // response appears in both places.
+  const byResponseId = new Map();
+  const withoutResponseId = [];
+  for (const record of candidates) {
+    if (!record.responseId) {
+      withoutResponseId.push(record);
+      continue;
+    }
+    const previous = byResponseId.get(record.responseId);
+    if (!previous || record.sourcePriority > previous.sourcePriority) {
+      byResponseId.set(record.responseId, record);
+    }
+  }
+
+  const responseDeduplicated = [...byResponseId.values(), ...withoutResponseId];
+  const canonical = responseDeduplicated.filter((record) => record.sourceKind === "pi");
+  const transcripts = responseDeduplicated.filter((record) => record.sourceKind === "transcript");
+
+  // Older/sanitized transcripts may omit responseId. Pair those copies with
+  // canonical entries only when model, usage, content, and completion time
+  // agree. Matching is one-to-one and cross-schema, so two independent Pi
+  // entries (or two transcript entries) are never collapsed by payload.
+  const canonicalByIdentity = new Map();
+  for (const record of canonical) {
+    const key = `${record.project}\u0000${record.crossSchemaIdentity}`;
+    const matches = canonicalByIdentity.get(key) || [];
+    matches.push(record);
+    canonicalByIdentity.set(key, matches);
+  }
+
+  const matchedCanonical = new Set();
+  const unique = [...canonical];
+  for (const transcript of transcripts) {
+    const key = `${transcript.project}\u0000${transcript.crossSchemaIdentity}`;
+    const match = (canonicalByIdentity.get(key) || [])
+      .filter((record) => !matchedCanonical.has(record))
+      // Distinct non-empty responseIds are authoritative evidence of distinct
+      // responses, even when payload and completion time happen to match.
+      .filter((record) => !record.responseId || !transcript.responseId)
+      .map((record) => ({
+        record,
+        distance: Math.abs(record.timestampMs - transcript.timestampMs),
+      }))
+      .filter(({ distance }) => distance <= 5000)
+      .sort((a, b) => a.distance - b.distance)[0];
+
+    if (match) {
+      matchedCanonical.add(match.record);
+    } else {
+      unique.push(transcript);
+    }
+  }
+
+  return unique.map(({
+    timestampMs,
+    responseId,
+    crossSchemaIdentity: _crossSchemaIdentity,
+    sourceKind,
+    sourcePriority,
+    ...record
+  }) => record);
 }
 
 const emptyAgg = () => ({

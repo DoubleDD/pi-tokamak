@@ -96,7 +96,7 @@ Theme preference persists via `localStorage`.
 
 ## How it works
 
-Pi records each assistant message's `usage` block in JSONL session logs. pi-tokamak parses and aggregates them with zero dependencies on pi internals.
+Pi records each assistant message's `usage` block in JSONL session logs. pi-tokamak parses and aggregates them with zero dependencies on pi internals. It recursively reads standard Pi sessions and nested `pi-subagents` transcripts (including `subagent-artifacts`), while deduplicating model responses that appear in both logs.
 
 ```json
 {

@@ -11,6 +11,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 
 // ─── release-notes helpers ────────────────────────────────────────
 
@@ -114,17 +115,11 @@ function isAlive(port: number): Promise<boolean> {
 
 /** 启动 tokamak 服务，返回端口 */
 async function startServer(): Promise<number> {
-  const TOKAMAK_BIN = "/Volumes/code/com.github/pi-token-stats/bin/tokamak.mjs";
-  const TOKAMAK_NPM = "tokamak";
-
-  // 优先用源码路径，fallback 到全局 npm 安装
-  let bin = TOKAMAK_BIN;
+  // Resolve the CLI bundled with this package instead of relying on a
+  // developer-machine path or a separately installed global executable.
+  const bin = fileURLToPath(new URL("../../bin/tokamak.mjs", import.meta.url));
   if (!fs.existsSync(bin)) {
-    try {
-      bin = execSync("which tokamak", { encoding: "utf8" }).trim();
-    } catch {
-      throw new Error("tokamak not found — install with: npm install -g pi-tokamak");
-    }
+    throw new Error(`bundled tokamak CLI not found: ${bin}`);
   }
 
   return new Promise((resolve, reject) => {
